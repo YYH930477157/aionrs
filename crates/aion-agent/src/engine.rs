@@ -22,6 +22,7 @@ use crate::orchestration::{
 use crate::output::{OutputSink, UsageReport};
 use crate::plan::prompt::plan_mode_instructions;
 use crate::plan::state::PlanState;
+use crate::pre_tool_guard::PreToolGuard;
 use crate::session::{Session, SessionManager};
 use crate::stream::StreamOutcome;
 use crate::tool_call::{
@@ -118,6 +119,8 @@ pub struct AgentEngine {
     tools: ToolRegistry,
     /// Runtime authorization applied to tool advertisement and execution.
     tool_policy: ToolPolicy,
+    /// Optional host-registered guard invoked immediately before tool approval/execution.
+    pre_tool_guard: Option<Arc<dyn PreToolGuard>>,
     /// Shared tool confirmer used for approval policy decisions.
     confirmer: Arc<Mutex<ToolConfirmer>>,
     /// Tool names currently allowed without additional approval.
@@ -263,6 +266,7 @@ impl AgentEngine {
                 .unwrap_or(DEFAULT_MAX_TOOL_CALL_FAILURE),
             tools,
             tool_policy: ToolPolicy::default(),
+            pre_tool_guard: None,
             confirmer: Arc::new(Mutex::new(confirmer)),
             allow_list,
             hooks: Some(HookEngine::new_with_env(config.hooks.clone(), cwd.clone(), runtime_env)),
@@ -362,6 +366,7 @@ impl AgentEngine {
                 .unwrap_or(DEFAULT_MAX_TOOL_CALL_FAILURE),
             tools,
             tool_policy: ToolPolicy::default(),
+            pre_tool_guard: None,
             confirmer: Arc::new(Mutex::new(confirmer)),
             allow_list,
             hooks: Some(HookEngine::new_with_env(config.hooks.clone(), cwd, runtime_env)),
@@ -459,6 +464,12 @@ impl AgentEngine {
 
     pub fn set_protocol_writer(&mut self, writer: Arc<dyn ProtocolEmitter>) {
         self.protocol_writer = Some(writer);
+    }
+
+    /// Register a host-supplied pre-tool guard checked immediately before tool
+    /// approval and execution.
+    pub fn set_pre_tool_guard(&mut self, guard: Arc<dyn PreToolGuard>) {
+        self.pre_tool_guard = Some(guard);
     }
 
     /// Set the initial reasoning effort override (used by sub-agents spawned with an effort override).
@@ -819,6 +830,7 @@ impl AgentEngine {
                 auto_approve,
                 &self.allow_list,
                 self.hooks.as_mut(),
+                self.pre_tool_guard.as_deref(),
                 self.compact_level,
                 self.toon_enabled,
                 self.compact_config.tool_output_max_bytes,
@@ -838,6 +850,7 @@ impl AgentEngine {
                 &executable_tool_calls,
                 &self.confirmer,
                 self.hooks.as_mut(),
+                self.pre_tool_guard.as_deref(),
                 self.compact_level,
                 self.toon_enabled,
                 self.compact_config.tool_output_max_bytes,

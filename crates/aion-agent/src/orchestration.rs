@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::confirm::{ConfirmResult, ToolConfirmer};
+use crate::pre_tool_guard::{PreToolGuard, PreToolGuardDecision};
 use aion_config::compact::CompactConfig;
 use aion_config::hooks::HookEngine;
 use aion_protocol::events::{OutputType, ProtocolEvent, ToolCategory, ToolInfo, ToolStatus};
@@ -47,6 +48,7 @@ pub async fn execute_tool_calls(
         tool_calls,
         confirmer,
         hooks,
+        None,
         compaction_level,
         toon_enabled,
         CompactConfig::default().tool_output_max_bytes,
@@ -60,6 +62,7 @@ pub(crate) async fn execute_tool_calls_with_output_limit(
     tool_calls: &[ContentBlock],
     confirmer: &Arc<Mutex<ToolConfirmer>>,
     mut hooks: Option<&mut HookEngine>,
+    pre_tool_guard: Option<&dyn PreToolGuard>,
     compaction_level: aion_compact::CompactLevel,
     toon_enabled: bool,
     tool_output_max_bytes: usize,
@@ -100,6 +103,7 @@ pub(crate) async fn execute_tool_calls_with_output_limit(
                                 registry,
                                 call,
                                 hooks_shared,
+                                pre_tool_guard,
                                 compaction_level,
                                 toon_enabled,
                                 tool_output_max_bytes,
@@ -142,6 +146,7 @@ pub(crate) async fn execute_tool_calls_with_output_limit(
                                 registry,
                                 &call,
                                 hooks_shared,
+                                pre_tool_guard,
                                 compaction_level,
                                 toon_enabled,
                                 tool_output_max_bytes,
@@ -223,6 +228,7 @@ async fn execute_single(
     registry: &ToolRegistry,
     call: &ContentBlock,
     hooks: Option<&HookEngine>,
+    pre_tool_guard: Option<&dyn PreToolGuard>,
     compaction_level: aion_compact::CompactLevel,
     toon_enabled: bool,
     tool_output_max_bytes: usize,
@@ -233,6 +239,26 @@ async fn execute_single(
 
     let start = std::time::Instant::now();
     tracing::info!(target: "aion_agent", tool = %name, call_id = %id, "tool execution started");
+
+    if let Some(guard) = pre_tool_guard
+        && let PreToolGuardDecision::Deny(reason) = guard.check(name, input)
+    {
+        tracing::warn!(
+            target: "aion_agent",
+            tool = %name,
+            call_id = %id,
+            "tool execution denied by pre-tool guard"
+        );
+        return (
+            ContentBlock::ToolResult {
+                tool_use_id: id.clone(),
+                content: reason,
+                is_error: true,
+            },
+            None,
+            Vec::new(),
+        );
+    }
 
     // Run pre-tool-use hooks
     if let Some(hook_engine) = hooks
@@ -352,6 +378,7 @@ pub async fn execute_tool_calls_with_approval(
         auto_approve,
         allow_list,
         hooks,
+        None,
         compaction_level,
         toon_enabled,
         CompactConfig::default().tool_output_max_bytes,
@@ -369,6 +396,7 @@ pub(crate) async fn execute_tool_calls_with_approval_and_output_limit(
     auto_approve: bool,
     allow_list: &[String],
     mut hooks: Option<&mut HookEngine>,
+    pre_tool_guard: Option<&dyn PreToolGuard>,
     compaction_level: aion_compact::CompactLevel,
     toon_enabled: bool,
     tool_output_max_bytes: usize,
@@ -403,6 +431,33 @@ pub(crate) async fn execute_tool_calls_with_approval_and_output_limit(
         let ContentBlock::ToolUse { id, name, input, .. } = call else {
             continue;
         };
+
+        if let Some(guard) = pre_tool_guard
+            && let PreToolGuardDecision::Deny(reason) = guard.check(name, input)
+        {
+            tracing::warn!(
+                target: "aion_agent",
+                tool = %name,
+                call_id = %id,
+                "tool execution denied by pre-tool guard"
+            );
+            let _ = writer.emit(&ProtocolEvent::ToolResult {
+                msg_id: msg_id.to_string(),
+                call_id: id.clone(),
+                tool_name: name.clone(),
+                status: ToolStatus::Error,
+                output: reason.clone(),
+                output_type: OutputType::Text,
+                metadata: None,
+            });
+            results.push(ContentBlock::ToolResult {
+                tool_use_id: id.clone(),
+                content: reason,
+                is_error: true,
+            });
+            modifiers.push(None);
+            continue;
+        }
 
         let tool = registry.get(name);
         let category = tool.map(|t| t.category()).unwrap_or(ToolCategory::Exec);
@@ -467,6 +522,7 @@ pub(crate) async fn execute_tool_calls_with_approval_and_output_limit(
                 registry,
                 call,
                 hooks_shared,
+                None,
                 compaction_level,
                 toon_enabled,
                 tool_output_max_bytes,
